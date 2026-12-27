@@ -17,17 +17,17 @@ Configuration via environment:
 ```sh
 export SESAME_RTSP_URL=rtsp://USER:PASSWORD@CAMERA_IP:554/PATH   # required
 export SESAME_HASS_WEBHOOK_URL=http://HASS_HOST:8123/api/webhook/ID  # required
-export SESAME_ENROLLED_WAV=enrolled_user.wav   # optional, enrolled voice sample
-export SESAME_SECRET_PHRASE="open sesame"      # optional
+export SESAME_ENROLLED_DIR=enrolled            # optional, one <name>.wav per user
+export SESAME_SECRET_PHRASE="open sesame"      # optional, default passphrase
 ```
 
-Other optional overrides: `SESAME_SIMILARITY_THRESHOLD`, `SESAME_WHISPER_MODEL`, `SESAME_WHISPER_LANGUAGE` (empty = auto-detect),
+Other optional overrides: `SESAME_SIMILARITY_THRESHOLD` (default 0.45), `SESAME_WHISPER_MODEL`, `SESAME_WHISPER_LANGUAGE` (empty = auto-detect),
 `SESAME_WHISPER_COMPUTE_TYPE`, `SESAME_INFERENCE_THREADS`, `SESAME_TRIGGER_COOLDOWN_S`.
 
 # Language
 
 English is the default (`base.en` model, language `en`). For another language, switch to a multilingual Whisper model,
-set the language code, and write the secret phrase in that language (any script):
+set the language code, and write the passphrases in that language (any script):
 
 ```sh
 export SESAME_WHISPER_MODEL=base         # multilingual; larger models (small, medium) are more accurate
@@ -35,17 +35,35 @@ export SESAME_WHISPER_LANGUAGE=hu        # ISO 639-1 code; empty value = auto-de
 export SESAME_SECRET_PHRASE="nyisd ki sézám"
 ```
 
-The phrase is matched against the transcript case-insensitively, ignoring punctuation, as a substring.
+A passphrase is matched against the transcript case-insensitively, ignoring punctuation, as a substring.
 Speaker verification is language-independent. If the phrase is not recognized, check what Whisper heard in the
-`Voice matched ... heard='...'` log line and adapt the phrase to its spelling.
+`heard='...'` in the log and adapt the phrase to its spelling.
 
-# Initialize wav files / enroll audio fragments
+# Enroll users
 
-Record a few seconds of the owner speaking from the camera and save it as `enrolled_user.wav` (or point `SESAME_ENROLLED_WAV` at it):
+Each user is a `<name>.wav` in the enrolled directory (`enrolled/` by default). The file name is the user name.
+Record 10+ seconds of the user speaking normally, ideally from the camera itself so the microphone and channel match:
 
 ```sh
-ffmpeg -rtsp_transport tcp -i "$SESAME_RTSP_URL" -vn -sn -dn -c:a pcm_s16le enrolled_user.wav
+mkdir -p enrolled
+ffmpeg -rtsp_transport tcp -i "$SESAME_RTSP_URL" -t 15 -vn -sn -dn -c:a pcm_s16le enrolled/alice.wav
 ```
+
+To give a user their own passphrase, put it in `enrolled/alice.txt` (UTF-8). Otherwise `SESAME_SECRET_PHRASE` applies.
+Changes need a restart.
+
+# How the gate decides
+
+Every utterance that reaches verification gets exactly one log line:
+
+- `GRANTED: alice (similarity 0.797) said their passphrase; heard='...'`: the gate opens.
+- `DENIED: voice not recognized (closest: alice 0.192 < threshold 0.45)`: no enrolled voice is close enough.
+- `DENIED: voice matches alice 0.710, carol 0.680 but their passphrase was not heard; heard='...'`: voice(s) matched, passphrase did not.
+
+All users above the similarity threshold are candidates, and the transcript is checked against each candidate's own passphrase.
+After a grant, `Gate opened` or `Gate NOT opened` (cooldown, webhook failure) reports the webhook outcome.
+Raise `SESAME_SIMILARITY_THRESHOLD` if voices are confused; lower it if the owner is rejected (see the logged scores).
+Very short sounds (under ~0.5 s of speech) are ignored without a log line.
 
 # Run
 

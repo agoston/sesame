@@ -52,9 +52,14 @@ class Config:
     # repr=False: both URLs embed secrets and must not leak through logged configs.
     rtsp_url: str = field(repr=False)
     hass_webhook_url: str = field(repr=False)
-    enrolled_wav: Path = Path("enrolled_user.wav")
+    # One <name>.wav per user, with an optional <name>.txt holding that user's own passphrase.
+    enrolled_dir: Path = Path("enrolled")
+    # Passphrase for users without a <name>.txt.
     secret_phrase: str = "open sesame"
-    similarity_threshold: float = 0.55
+    # Cosine similarity of ECAPA voiceprints. On 8 kHz speech, short genuine utterances score
+    # ~0.5-0.9 and other voices stay below ~0.3. The passphrase is a second factor, so the
+    # threshold favors not locking out the owner. Tune from the scores in the log.
+    similarity_threshold: float = 0.45
     vad_threshold: float = 0.5
     # 8 chunks (256 ms) preserves soft onset consonants/vowels spoken before VAD crosses threshold.
     pre_roll_chunks: int = 8
@@ -100,7 +105,7 @@ class Config:
 
 # Field defaults live only on Config; these fields can be overridden via SESAME_<FIELD>.
 _ENV_OVERRIDES: Final[dict[str, Callable[[str], Any]]] = {
-    "enrolled_wav": Path,
+    "enrolled_dir": Path,
     "secret_phrase": str,
     "similarity_threshold": float,
     "whisper_model": str,
@@ -116,6 +121,10 @@ def normalize_phrase(text: str) -> str:
     Hyphenated outputs then still match spaced passphrases.
     """
     return _SEPARATORS_RE.sub(" ", unicodedata.normalize("NFKC", text).casefold()).strip()
+
+
+def _elapsed_ms(started_at: float) -> float:
+    return (time.monotonic() - started_at) * 1000.0
 
 
 def pcm_to_float(raw_pcm: bytes) -> npt.NDArray[np.float32]:
@@ -220,23 +229,28 @@ class UtteranceSegmenter:
         self._silence_chunks = 0
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class EnrolledUser:
+    name: str
+    phrase: str  # normalized
+    embedding: torch.Tensor
+
+
 class VoiceAuthenticator:
     """Two-stage verifier: cheap ECAPA-TDNN voiceprint gate before heavier Whisper ASR."""
 
     def __init__(self, config: Config) -> None:
         self._config = config
-        self._phrase = normalize_phrase(config.secret_phrase)
-        if not self._phrase:
-            raise ValueError("secret_phrase must contain at least one letter or digit.")
-
         logger.info("Loading speaker verification model...")
         self._speaker_model = EncoderClassifier.from_hparams(
             source=config.speaker_model_source,
             savedir=str(config.speaker_model_dir),
             run_opts={"device": "cpu"},
         )
-        enrolled_audio = load_pcm_via_ffmpeg(config.enrolled_wav)
-        self._enrolled_embedding: torch.Tensor = self._embed(enrolled_audio)
+        self._users = self._load_users()
+        logger.info(
+            "Enrolled %d user(s): %s.", len(self._users), ", ".join(user.name for user in self._users)
+        )
 
         logger.info(
             "Loading Whisper model '%s' (compute_type=%s, threads=%d)...",
@@ -251,6 +265,25 @@ class VoiceAuthenticator:
             cpu_threads=config.inference_threads,
         )
 
+    def _load_users(self) -> list[EnrolledUser]:
+        wavs = sorted(self._config.enrolled_dir.glob("*.wav"))
+        if not wavs:
+            raise FileNotFoundError(f"No enrolled <name>.wav files in {self._config.enrolled_dir}")
+
+        users = []
+        for wav in wavs:
+            phrase_file = wav.with_suffix(".txt")
+            raw_phrase = (
+                phrase_file.read_text(encoding="utf-8")
+                if phrase_file.is_file()
+                else self._config.secret_phrase
+            )
+            phrase = normalize_phrase(raw_phrase)
+            if not phrase:
+                raise ValueError(f"Passphrase for '{wav.stem}' must contain at least one letter or digit.")
+            users.append(EnrolledUser(wav.stem, phrase, self._embed(load_pcm_via_ffmpeg(wav))))
+        return users
+
     def _embed(self, audio: npt.NDArray[np.float32]) -> torch.Tensor:
         with torch.inference_mode():
             tensor = torch.from_numpy(audio).unsqueeze(0)
@@ -259,18 +292,54 @@ class VoiceAuthenticator:
             return F.normalize(embedding, dim=0)
 
     def verify(self, audio: npt.NDArray[np.float32]) -> bool:
-        """Check voice identity before transcription to avoid running Whisper on passersby."""
+        """Open only if a voice-matching user's own passphrase is heard.
+
+        Voice is checked first to avoid running Whisper on passersby. Several users may pass the
+        voice threshold (similar voices), so the transcript is tried against every such user.
+        """
         started_at = time.monotonic()
-        similarity = float(torch.dot(self._enrolled_embedding, self._embed(audio)).item())
-        if similarity < self._config.similarity_threshold:
+        threshold = self._config.similarity_threshold
+        embedding = self._embed(audio)
+        scores = [(user, float(torch.dot(user.embedding, embedding))) for user in self._users]
+        candidates = sorted(
+            ((user, score) for user, score in scores if score >= threshold),
+            key=lambda candidate: candidate[1],
+            reverse=True,
+        )
+        if not candidates:
+            closest, closest_score = max(scores, key=lambda candidate: candidate[1])
             logger.info(
-                "Voice rejected (similarity=%.3f, threshold=%.2f, %.0f ms).",
-                similarity,
-                self._config.similarity_threshold,
-                (time.monotonic() - started_at) * 1000.0,
+                "DENIED: voice not recognized (closest: %s %.3f < threshold %.2f) [%.0f ms]",
+                closest.name,
+                closest_score,
+                threshold,
+                _elapsed_ms(started_at),
             )
             return False
 
+        transcript = self._transcribe(audio)
+        voices = ", ".join(f"{user.name} {score:.3f}" for user, score in candidates)
+        # Substring, not word-boundary, match: scripts like Chinese or Japanese have no word spaces.
+        for user, score in candidates:
+            if user.phrase in transcript:
+                logger.info(
+                    "GRANTED: %s (similarity %.3f) said their passphrase; heard='%s' [%.0f ms]",
+                    user.name,
+                    score,
+                    transcript,
+                    _elapsed_ms(started_at),
+                )
+                return True
+
+        logger.info(
+            "DENIED: voice matches %s but their passphrase was not heard; heard='%s' [%.0f ms]",
+            voices,
+            transcript,
+            _elapsed_ms(started_at),
+        )
+        return False
+
+    def _transcribe(self, audio: npt.NDArray[np.float32]) -> str:
         # Do not pass initial_prompt=secret_phrase: Whisper hallucinates prompt words on noise.
         segments, _ = self._whisper.transcribe(
             audio,
@@ -279,15 +348,7 @@ class VoiceAuthenticator:
             temperature=0.0,
             without_timestamps=True,
         )
-        transcript = normalize_phrase(" ".join(segment.text for segment in segments))
-        logger.info(
-            "Voice matched (similarity=%.3f), heard='%s' (%.0f ms).",
-            similarity,
-            transcript,
-            (time.monotonic() - started_at) * 1000.0,
-        )
-        # Substring, not word-boundary, match: scripts like Chinese or Japanese have no word spaces.
-        return self._phrase in transcript
+        return normalize_phrase(" ".join(segment.text for segment in segments))
 
 
 class GateTrigger:
@@ -304,7 +365,7 @@ class GateTrigger:
         elapsed = now - self._last_trigger_monotonic
         if elapsed < self._cooldown_s:
             logger.info(
-                "Gate trigger suppressed by cooldown (%.1fs remaining).",
+                "Gate NOT opened: cooldown active (%.1fs remaining).",
                 self._cooldown_s - elapsed,
             )
             return
@@ -312,11 +373,11 @@ class GateTrigger:
         try:
             requests.post(self._webhook_url, timeout=self._timeout_s).raise_for_status()
         except requests.RequestException as exc:
-            logger.error("Home Assistant webhook failed: %s", exc)
+            logger.error("Gate NOT opened: Home Assistant webhook failed: %s", exc)
             return
 
         self._last_trigger_monotonic = now
-        logger.info("Gate webhook triggered successfully.")
+        logger.info("Gate opened: webhook accepted.")
 
 
 class RtspAudioStream:
