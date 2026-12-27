@@ -24,6 +24,7 @@ import threading
 import time
 from types import FrameType
 from typing import Any, Final
+import unicodedata
 
 from faster_whisper import WhisperModel
 import numpy as np
@@ -43,7 +44,7 @@ CHUNK_SAMPLES: Final[int] = 512
 CHUNK_BYTES: Final[int] = CHUNK_SAMPLES * 2
 INT16_SCALE: Final[np.float32] = np.float32(1.0 / 32768.0)
 
-_NON_ALNUM_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+")
+_SEPARATORS_RE: Final[re.Pattern[str]] = re.compile(r"[\W_]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +64,8 @@ class Config:
     min_speech_chunks: int = 16
     # Hard ceiling bounds RAM and prevents continuous wind/rain from starving Whisper.
     max_utterance_chunks: int = 188
-    # English-only models skip multilingual head overhead; override language=None only if needed.
+    # English-only models skip multilingual head overhead. For other languages use a multilingual
+    # model (e.g. "base") and set the language, or None to auto-detect.
     whisper_model: str = "base.en"
     whisper_language: str | None = "en"
     # Pre-AVX2 CPUs (e.g. Ivy Bridge i5-3570K) lack fast int8 SIMD; benchmark float32 vs int8 locally.
@@ -110,8 +112,10 @@ _ENV_OVERRIDES: Final[dict[str, Callable[[str], Any]]] = {
 
 
 def normalize_phrase(text: str) -> str:
-    """Replace punctuation runs with spaces so hyphenated outputs still match spaced passphrases."""
-    return _NON_ALNUM_RE.sub(" ", text.lower()).strip()
+    """Language-neutral form: case-folded, composed Unicode, punctuation runs collapsed to spaces.
+    Hyphenated outputs then still match spaced passphrases.
+    """
+    return _SEPARATORS_RE.sub(" ", unicodedata.normalize("NFKC", text).casefold()).strip()
 
 
 def pcm_to_float(raw_pcm: bytes) -> npt.NDArray[np.float32]:
@@ -221,12 +225,9 @@ class VoiceAuthenticator:
 
     def __init__(self, config: Config) -> None:
         self._config = config
-        normalized_secret = normalize_phrase(config.secret_phrase)
-        if not normalized_secret:
-            raise ValueError("secret_phrase must contain at least one alphanumeric character.")
-        self._phrase_pattern: Final[re.Pattern[str]] = re.compile(
-            rf"\b{re.escape(normalized_secret)}\b"
-        )
+        self._phrase = normalize_phrase(config.secret_phrase)
+        if not self._phrase:
+            raise ValueError("secret_phrase must contain at least one letter or digit.")
 
         logger.info("Loading speaker verification model...")
         self._speaker_model = EncoderClassifier.from_hparams(
@@ -285,7 +286,8 @@ class VoiceAuthenticator:
             transcript,
             (time.monotonic() - started_at) * 1000.0,
         )
-        return self._phrase_pattern.search(transcript) is not None
+        # Substring, not word-boundary, match: scripts like Chinese or Japanese have no word spaces.
+        return self._phrase in transcript
 
 
 class GateTrigger:
